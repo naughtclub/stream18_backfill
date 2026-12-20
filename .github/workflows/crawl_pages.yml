@@ -2,7 +2,7 @@ name: Crawl Older Data18 Pages
 
 on:
   schedule:
-    - cron: "45 * * * *"
+    - cron: "45 * * * *" 
   workflow_dispatch:
     inputs:
       start_page:
