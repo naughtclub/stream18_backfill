@@ -2,7 +2,7 @@ name: Crawl Older Data18 Pages
 
 on:
   schedule:
-    - cron: "20 */2 * * *"
+    - cron: "45 * * * *"
   workflow_dispatch:
     inputs:
       start_page:
@@ -21,8 +21,8 @@ on:
         description: "Soft time cap per run in seconds (7200 = 2 hours)"
         default: "7200"
       max_target_rows:
-        description: "Stop crawling once Supabase reaches this many rows (0 = no cap)"
-        default: "50000"
+        description: "Stop crawling once Aiven reaches this many rows (0 = no cap)"
+        default: "150000"
       hop:
         description: "Current relay hop (start at 1)"
         default: "1"
@@ -30,7 +30,7 @@ on:
         description: "Total chained runs (1 = single run, 5 = ~10h overnight)"
         default: "1"
       dry_run:
-        description: "Preview without writing to Supabase or crawl_state.json"
+        description: "Preview without writing to Aiven or crawl_state.json"
         type: boolean
         default: false
 
@@ -50,7 +50,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
+          cache: "pip"
       - run: pip install -r requirements.txt
       - name: Crawl older pages (hop ${{ inputs.hop || '1' }}/${{ inputs.max_hops || '1' }})
         id: run_crawl
@@ -61,13 +62,13 @@ jobs:
           AUTO_RESUME: ${{ (github.event_name == 'schedule' || inputs.start_page == '') && 'true' || 'false' }}
           VERIFY_IMB: "false"
           START_PAGE: ${{ inputs.start_page }}
-          MAX_PAGES: ${{ github.event_name == 'schedule' && '3' || (inputs.max_pages || '120') }}
-          MAX_SCENES_PER_RUN: ${{ github.event_name == 'schedule' && '90' || (inputs.max_scenes || '3600') }}
+          MAX_PAGES: ${{ github.event_name == 'schedule' && '10' || (inputs.max_pages || '120') }}
+          MAX_SCENES_PER_RUN: ${{ github.event_name == 'schedule' && '300' || (inputs.max_scenes || '3600') }}
           DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec || '1.6' }}
           PAGE_DELAY_SEC: "2.5"
-          MAX_RUNTIME_SEC: ${{ github.event_name == 'schedule' && '480' || (inputs.max_runtime_sec || '7200') }}
+          MAX_RUNTIME_SEC: ${{ github.event_name == 'schedule' && '1200' || (inputs.max_runtime_sec || '7200') }}
           COOLDOWN_MINUTES: "120"
-          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '50000' }}
+          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '150000' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scripts/crawl_pages.py
 
@@ -91,7 +92,7 @@ jobs:
           MAX_SCENES: ${{ inputs.max_scenes || '3600' }}
           DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec || '1.6' }}
           MAX_RUNTIME_SEC: ${{ inputs.max_runtime_sec || '7200' }}
-          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '50000' }}
+          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '150000' }}
         run: |
           if [ -z "$GH_TOKEN" ] || [ "$MAX_HOPS" -le 1 ]; then
             exit 0
