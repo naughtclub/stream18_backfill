@@ -1,34 +1,20 @@
 name: Crawl Older Data18 Pages
 
 on:
-  schedule:
-    - cron: "45 * * * *" 
   workflow_dispatch:
     inputs:
       start_page:
         description: "Optional override page (leave blank to auto-resume from crawl_state.json)"
         default: ""
-      max_pages:
-        description: "Max pages per run"
-        default: "120"
-      max_scenes:
-        description: "Max new scenes per run"
-        default: "3600"
       detail_delay_sec:
         description: "Base delay between detail requests (jitter added automatically)"
-        default: "1.6"
+        default: "1.2"
       max_runtime_sec:
-        description: "Soft time cap per run in seconds (7200 = 2 hours)"
-        default: "7200"
+        description: "Soft time cap per run in seconds (18000 = 5 hours)"
+        default: "18000"
       max_target_rows:
-        description: "Stop crawling once Aiven reaches this many rows (0 = no cap)"
-        default: "150000"
-      hop:
-        description: "Current relay hop (start at 1)"
-        default: "1"
-      max_hops:
-        description: "Total chained runs (1 = single run, 5 = ~10h overnight)"
-        default: "1"
+        description: "Row cap (0 = unlimited)"
+        default: "0"
       dry_run:
         description: "Preview without writing to Aiven or crawl_state.json"
         type: boolean
@@ -45,30 +31,33 @@ concurrency:
 jobs:
   crawl:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: "pip"
       - run: pip install -r requirements.txt
-      - name: Crawl older pages (hop ${{ inputs.hop || '1' }}/${{ inputs.max_hops || '1' }})
+
+      - name: Crawl older pages (unlimited)
         id: run_crawl
         continue-on-error: true
         env:
           AIVEN_URI: ${{ secrets.AIVEN_URI }}
           LISTING_PAGE_TEMPLATE: ${{ vars.LISTING_PAGE_TEMPLATE }}
-          AUTO_RESUME: ${{ (github.event_name == 'schedule' || inputs.start_page == '') && 'true' || 'false' }}
+          AUTO_RESUME: ${{ inputs.start_page == '' && 'true' || 'false' }}
           VERIFY_IMB: "false"
           START_PAGE: ${{ inputs.start_page }}
-          MAX_PAGES: ${{ github.event_name == 'schedule' && '10' || (inputs.max_pages || '120') }}
-          MAX_SCENES_PER_RUN: ${{ github.event_name == 'schedule' && '300' || (inputs.max_scenes || '3600') }}
-          DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec || '1.6' }}
-          PAGE_DELAY_SEC: "2.5"
-          MAX_RUNTIME_SEC: ${{ github.event_name == 'schedule' && '1200' || (inputs.max_runtime_sec || '7200') }}
-          COOLDOWN_MINUTES: "120"
-          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '150000' }}
+          MAX_PAGES: "99999"
+          MAX_SCENES_PER_RUN: "99999"
+          DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec || '1.2' }}
+          PAGE_DELAY_SEC: "2.0"
+          MAX_RUNTIME_SEC: ${{ inputs.max_runtime_sec || '18000' }}
+          COOLDOWN_MINUTES: "60"
+          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '0' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scripts/crawl_pages.py
 
@@ -80,50 +69,6 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add data/crawl_state.json
             git diff --cached --quiet || (git commit -m "chore: update crawl state [skip ci]" && git pull --rebase origin main && git push)
-          fi
-
-      - name: Trigger next hop if unfinished
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.dry_run != true }}
-        env:
-          GH_TOKEN: ${{ secrets.GH_RELAY_PAT }}
-          CUR_HOP: ${{ inputs.hop || '1' }}
-          MAX_HOPS: ${{ inputs.max_hops || '1' }}
-          MAX_PAGES: ${{ inputs.max_pages || '120' }}
-          MAX_SCENES: ${{ inputs.max_scenes || '3600' }}
-          DETAIL_DELAY_SEC: ${{ inputs.detail_delay_sec || '1.6' }}
-          MAX_RUNTIME_SEC: ${{ inputs.max_runtime_sec || '7200' }}
-          MAX_TARGET_ROWS: ${{ inputs.max_target_rows || '150000' }}
-        run: |
-          if [ -z "$GH_TOKEN" ] || [ "$MAX_HOPS" -le 1 ]; then
-            exit 0
-          fi
-          SHOULD_CHAIN=$(python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          p = Path("data/crawl_state.json")
-          if not p.exists():
-              print("no")
-              raise SystemExit
-          s = json.loads(p.read_text(encoding="utf-8"))
-          hop = int(os.environ["CUR_HOP"])
-          max_hops = int(os.environ["MAX_HOPS"])
-          status = str(s.get("last_status", ""))
-          print("yes" if (hop < max_hops and status in {"ok", "runtime-cap"}) else "no")
-          PY
-          )
-          if [ "$SHOULD_CHAIN" = "yes" ]; then
-            NEXT_HOP=$((CUR_HOP + 1))
-            echo "[relay] Dispatching hop $NEXT_HOP/$MAX_HOPS..."
-            gh workflow run crawl_pages.yml --ref main \
-              -f max_pages="$MAX_PAGES" \
-              -f max_scenes="$MAX_SCENES" \
-              -f detail_delay_sec="$DETAIL_DELAY_SEC" \
-              -f max_runtime_sec="$MAX_RUNTIME_SEC" \
-              -f max_target_rows="$MAX_TARGET_ROWS" \
-              -f hop="$NEXT_HOP" \
-              -f max_hops="$MAX_HOPS"
-          else
-            echo "[relay] Stopping relay (status logged in data/crawl_state.json)."
           fi
 
       - name: Fail job if Python hit a fatal error
