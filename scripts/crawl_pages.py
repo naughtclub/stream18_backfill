@@ -30,7 +30,7 @@ PAGE_DELAY_SEC = float(os.environ.get("PAGE_DELAY_SEC", "2.5"))
 DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.6"))
 MAX_RUNTIME_SEC = max(60, int(os.environ.get("MAX_RUNTIME_SEC", "1200")))
 COOLDOWN_MINUTES = max(15, int(os.environ.get("COOLDOWN_MINUTES", "120")))
-MAX_TARGET_ROWS = int(os.environ.get("MAX_TARGET_ROWS", "150000"))  # 0 = unlimited
+MAX_TARGET_ROWS = int(os.environ.get("MAX_TARGET_ROWS", "400000"))  # 0 = unlimited
 CUSTOM_TEMPLATE = os.environ.get("LISTING_PAGE_TEMPLATE", "").strip()
 
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
