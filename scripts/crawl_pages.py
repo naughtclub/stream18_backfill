@@ -23,15 +23,13 @@ STATE_FILE = Path(os.environ.get("STATE_FILE", "data/crawl_state.json"))
 DEFAULT_TOTAL_ANCHOR = int(os.environ.get("TOTAL_ANCHOR", "520729"))
 AUTO_RESUME = os.environ.get("AUTO_RESUME", "false").strip().lower() in {"1", "true", "yes"}
 OVERRIDE_START_PAGE = os.environ.get("START_PAGE", "").strip()
-MAX_PAGES = max(1, int(os.environ.get("MAX_PAGES", "10")))
-MAX_SCENES_PER_RUN = max(1, int(os.environ.get("MAX_SCENES_PER_RUN", "300")))
+MAX_PAGES = max(1, int(os.environ.get("MAX_PAGES", "99999")))
+MAX_SCENES_PER_RUN = max(1, int(os.environ.get("MAX_SCENES_PER_RUN", "99999")))
 BATCH_SIZE = max(1, int(os.environ.get("BATCH_SIZE", "100")))
 PAGE_DELAY_SEC = float(os.environ.get("PAGE_DELAY_SEC", "2.5"))
 DETAIL_DELAY_SEC = float(os.environ.get("DETAIL_DELAY_SEC", "1.6"))
-MAX_RUNTIME_SEC = max(60, int(os.environ.get("MAX_RUNTIME_SEC", "1200")))
-COOLDOWN_MINUTES = max(15, int(os.environ.get("COOLDOWN_MINUTES", "120")))
-MAX_TARGET_ROWS = int(os.environ.get("MAX_TARGET_ROWS", "400000"))  # 0 = unlimited
-CUSTOM_TEMPLATE = os.environ.get("LISTING_PAGE_TEMPLATE", "").strip()
+MAX_RUNTIME_SEC = max(60, int(os.environ.get("MAX_RUNTIME_SEC", "18000")))  # 5 hours COOLDOWN_MINUTES = max(15, int(os.environ.get("COOLDOWN_MINUTES", "120")))
+MAX_TARGET_ROWS = int(os.environ.get("MAX_TARGET_ROWS", "0"))  # 0 = unlimitedCUSTOM_TEMPLATE = os.environ.get("LISTING_PAGE_TEMPLATE", "").strip()
 
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
 VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
