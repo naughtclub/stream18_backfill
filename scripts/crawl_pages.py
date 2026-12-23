@@ -19,7 +19,9 @@ AIVEN_URI = (os.environ.get("AIVEN_URI") or os.environ.get("DATABASE_URL") or ""
 CDN_PREFIX = "https://cdn.dt18.com/media/scenes/"
 AGE_GATE_URL = "https://www.data18.com/sys/captcha"
 
-STATE_FILE = Path(os.environ.get("STATE_FILE", "data/crawl_state.json"))
+REFRESH_EXISTING = os.environ.get("REFRESH_EXISTING", "false").strip().lower() in {"1", "true", "yes"}
+DEFAULT_STATE_PATH = "data/refresh_state.json" if REFRESH_EXISTING else "data/crawl_state.json"
+STATE_FILE = Path(os.environ.get("STATE_FILE") or DEFAULT_STATE_PATH)
 DEFAULT_TOTAL_ANCHOR = int(os.environ.get("TOTAL_ANCHOR", "520729"))
 AUTO_RESUME = os.environ.get("AUTO_RESUME", "false").strip().lower() in {"1", "true", "yes"}
 OVERRIDE_START_PAGE = os.environ.get("START_PAGE", "").strip()
@@ -34,8 +36,11 @@ MAX_TARGET_ROWS = int(os.environ.get("MAX_TARGET_ROWS", "0"))  # 0 = unlimited
 CUSTOM_TEMPLATE = os.environ.get("LISTING_PAGE_TEMPLATE", "").strip()
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
 VERIFY_IMB = os.environ.get("VERIFY_IMB", "false").strip().lower() in {"1", "true", "yes"}
+FETCH_AJAX_IMB = os.environ.get("FETCH_AJAX_IMB", "true").strip().lower() in {"1", "true", "yes"}
 MAX_IMB_CHECKS = max(1, int(os.environ.get("MAX_IMB_CHECKS", "4")))
-SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "1200")))
+IMB_URL_RE = re.compile(r"(?:https?:)?//imb\.dt18\.com/[^\s\"'<>\\;,)]+", re.IGNORECASE)
+SYNOPSIS_MAX_LEN = max(100, int(os.environ.get("SYNOPSIS_MAX_LEN", "400")))
+MIN_META_DURATION_MIN = max(1, int(os.environ.get("MIN_META_DURATION_MIN", "5")))
 
 REQUEST_TIMEOUT = (10, 25)  # (connect_timeout, read_timeout)
 IMG_VERIFY_TIMEOUT = (8, 12)
@@ -54,6 +59,7 @@ SCENE_COLUMNS = (
     "list_id",
     "title",
     "release_date",
+    "duration_min",
     "poster_url",
     "hd_poster_url",
     "cast_names",
@@ -74,6 +80,7 @@ ON CONFLICT (scene_id) DO UPDATE SET
     list_id       = EXCLUDED.list_id,
     title         = EXCLUDED.title,
     release_date  = COALESCE(EXCLUDED.release_date, public.scenes.release_date),
+    duration_min  = COALESCE(EXCLUDED.duration_min, public.scenes.duration_min),
     poster_url    = COALESCE(EXCLUDED.poster_url, public.scenes.poster_url),
     hd_poster_url = COALESCE(EXCLUDED.hd_poster_url, public.scenes.hd_poster_url),
     cast_names    = EXCLUDED.cast_names,
@@ -87,8 +94,38 @@ ON CONFLICT (scene_id) DO UPDATE SET
     ingested_at   = EXCLUDED.ingested_at
 """
 
+# Used when REFRESH_EXISTING=true so old duplicated hd_poster_url, trailer durations,
+# polluted webserie values, and overlong synopses are cleanly replaced.
+REFRESH_UPSERT_SQL = f"""
+INSERT INTO public.scenes ({", ".join(SCENE_COLUMNS)})
+VALUES ({", ".join(["%s"] * len(SCENE_COLUMNS))})
+ON CONFLICT (scene_id) DO UPDATE SET
+    list_id       = EXCLUDED.list_id,
+    title         = EXCLUDED.title,
+    release_date  = COALESCE(EXCLUDED.release_date, public.scenes.release_date),
+    duration_min  = EXCLUDED.duration_min,
+    poster_url    = COALESCE(EXCLUDED.poster_url, public.scenes.poster_url),
+    hd_poster_url = EXCLUDED.hd_poster_url,
+    cast_names    = EXCLUDED.cast_names,
+    studio        = COALESCE(EXCLUDED.studio, public.scenes.studio),
+    webserie      = EXCLUDED.webserie,
+    site          = EXCLUDED.site,
+    network       = EXCLUDED.network,
+    media_group   = EXCLUDED.media_group,
+    synopsis      = EXCLUDED.synopsis,
+    search_text   = EXCLUDED.search_text,
+    ingested_at   = EXCLUDED.ingested_at
+"""
+
 BAD_SUBPATH_WORDS = ("/gallery", "/images", "/reviews", "/comments", "/forum", "/cast", "/edit")
 BAD_IMG_WORDS = ("logo", "favicon", "avatar", "placeholder", "banner", "sprite", "1x1", "icon-", "close_")
+SKIP_TEXT_PARENTS = {"script", "style", "noscript", "title", "head"}
+EMPTY_FIELD_VALUES = {"n/a", "none", "unknown", "-", "--"}
+BAD_ORG_VALUE_RE = re.compile(
+    r"^\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?)"
+    r"(?:\s*(?:&|and|,)\s*\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?|photos?|pics?))*$",
+    re.IGNORECASE,
+)
 BOT_MARKERS = (
     "just a moment",
     "cf-browser-verification",
@@ -121,20 +158,57 @@ LABEL_FIELD_MAP = {
     "website": "site",
     "webserie": "webserie",
     "webseries": "webserie",
-    "serie": "webserie",
-    "series": "webserie",
+    "web serie": "webserie",
+    "web series": "webserie",
     "network": "network",
     "media group": "media_group",
     "group": "media_group",
     "release date": "release_date",
     "released": "release_date",
     "date": "release_date",
+    "length": "duration_min",
+    "duration": "duration_min",
+    "runtime": "duration_min",
+    "run time": "duration_min",
     "cast": "cast_names",
     "starring": "cast_names",
     "performers": "cast_names",
     "models": "cast_names",
     "pornstars": "cast_names",
 }
+
+INLINE_ORG_KEYS_RX = "|".join(
+    sorted(
+        (re.escape(k) for k in LABEL_FIELD_MAP if k not in {"date", "length", "duration", "runtime", "run time"}),
+        key=len,
+        reverse=True,
+    )
+)
+INLINE_LABEL_NODE_RE = re.compile(
+    rf"(?:^|[|•·])\s*({INLINE_ORG_KEYS_RX})\s*:\s*",
+    re.IGNORECASE,
+)
+STOP_LABEL_IN_TEXT_RE = re.compile(
+    r"\||\b(?:web\s*series?|serie|series|movie|studio|site|network|media\s*group|group|duration|length|run\s*time|release\s*date|cast)\s*:",
+    re.IGNORECASE,
+)
+DURATION_INLINE_RE = re.compile(
+    r"(?:^|[|•·])\s*(?:duration|length|run\s*time)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+DURATION_CUT_RE = re.compile(
+    r"\bmovie\s+segment\s*:|\bmembership\s+site\b|[|*•]",
+    re.IGNORECASE,
+)
+DURATION_BODY_RE = re.compile(
+    r"(?:^|[|•·])\s*(?:length|duration|run\s*time)\s*:\s*"
+    r"(\d{1,2}:\d{2}(?::\d{2})?"
+    r"|(?:(?:\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
+    r"(?:\d{1,3}\s*(?:minutes?|mins?|min|m)\.?\s*,?\s*)"
+    r"(?:\d{1,2}\s*(?:seconds?|secs?|sec|s)\.?)?)"
+    r"|\d{1,2}\s*(?:hours?|hrs?|hr|h)\.?)",
+    re.IGNORECASE,
+)
 
 PRIMARY_SYNOPSIS_LABELS = {
     "story", "storyline", "scene description", "scene story",
@@ -255,6 +329,29 @@ def clean_title(raw: str) -> str:
     return title.strip()
 
 
+def clean_org_value(val: str) -> str:
+    cleaned = clean_text(val)
+    cleaned = re.sub(r"\s*\[Nav\]\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\s*[-–—]\s*\d[\d,]*\s+(?:movies?|scenes?|videos?|episodes?|dvds?|releases?|updates?).*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip(" :|-•·")
+
+
+def is_clean_org_value(val: str) -> bool:
+    cleaned = clean_org_value(val)
+    if not cleaned or len(cleaned) > 80:
+        return False
+    if cleaned.lower() in EMPTY_FIELD_VALUES:
+        return False
+    if BAD_ORG_VALUE_RE.match(cleaned):
+        return False
+    return True
+
+
 def parse_date(raw: Any) -> str | None:
     text = clean_text(raw)
     if not text:
@@ -272,6 +369,112 @@ def parse_date(raw: Any) -> str | None:
         except ValueError:
             continue
     return None
+
+
+def parse_duration_minutes(raw: Any) -> int | None:
+    text = clean_text(raw)
+    if not text:
+        return None
+
+    m_iso = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", text, re.IGNORECASE)
+    if m_iso and any(m_iso.groups()):
+        h = int(m_iso.group(1) or 0)
+        m = int(m_iso.group(2) or 0)
+        s = int(m_iso.group(3) or 0)
+        total_secs = h * 3600 + m * 60 + s
+        total = total_secs // 60 + (1 if total_secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
+    m_text = re.search(
+        r"\b(?:(\d{1,2})\s*(?:hours?|hrs?|hr|h)\.?\s*,?\s*)?"
+        r"(\d{1,3})\s*(?:minutes?|mins?|min|m)\.?"
+        r"(?:\s*,?\s*(\d{1,2})\s*(?:seconds?|secs?|sec|s)\.?)?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_text:
+        h = int(m_text.group(1) or 0)
+        m = int(m_text.group(2) or 0)
+        s = int(m_text.group(3) or 0)
+        total_secs = h * 3600 + m * 60 + s
+        total = total_secs // 60 + (1 if total_secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
+    m_h_only = re.search(r"\b(\d{1,2})\s*(?:hours?|hrs?|hr|h)\.?$", text, re.IGNORECASE)
+    if m_h_only:
+        total = int(m_h_only.group(1)) * 60
+        return total if 1 <= total <= 600 else None
+
+    m_hms = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", text)
+    if m_hms:
+        if m_hms.group(3) is not None:
+            h, m, s = int(m_hms.group(1)), int(m_hms.group(2)), int(m_hms.group(3))
+            if m < 60 and s < 60:
+                total = h * 60 + m + (1 if s >= 30 else 0)
+                return total if 1 <= total <= 600 else None
+        else:
+            m, s = int(m_hms.group(1)), int(m_hms.group(2))
+            if s < 60:
+                total = m + (1 if s >= 30 else 0)
+                return total if 1 <= total <= 600 else None
+
+    if re.fullmatch(r"\d{2,5}", text):
+        secs = int(text)
+        total = secs // 60 + (1 if secs % 60 >= 30 else 0)
+        return total if 1 <= total <= 600 else None
+
+    return None
+
+
+def _clean_duration_head(raw: str) -> str:
+    return DURATION_CUT_RE.split(clean_text(raw), maxsplit=1)[0].strip()
+
+
+def extract_duration_from_dom(soup: BeautifulSoup) -> int | None:
+    candidates: list[int] = []
+
+    for node in soup.find_all(string=DURATION_INLINE_RE):
+        if node.parent and node.parent.name in SKIP_TEXT_PARENTS:
+            continue
+        m = DURATION_INLINE_RE.search(str(node))
+        if not m:
+            continue
+        after_same = _clean_duration_head(m.group(1))
+        if after_same:
+            dur = parse_duration_minutes(after_same)
+            if dur:
+                candidates.append(dur)
+                continue
+        parts: list[str] = []
+        for sib in node.next_siblings:
+            name = getattr(sib, "name", None)
+            if name in {"br", "p", "div", "hr", "tr", "li", "h1", "h2", "h3", "h4"}:
+                break
+            raw = clean_text(sib.get_text(" ", strip=True) if name else str(sib))
+            if not raw:
+                continue
+            head = _clean_duration_head(raw)
+            if head:
+                parts.append(head)
+            if DURATION_CUT_RE.search(raw):
+                break
+        if parts:
+            dur = parse_duration_minutes(" ".join(parts))
+            if dur:
+                candidates.append(dur)
+
+    for el in soup.find_all(["p", "li", "td", "dd"]):
+        txt = clean_text(el.get_text(" ", strip=True))
+        if not txt or len(txt) > 400:
+            continue
+        m = DURATION_BODY_RE.search(txt)
+        if m:
+            dur = parse_duration_minutes(m.group(1))
+            if dur:
+                candidates.append(dur)
+
+    full_scenes = [d for d in candidates if d >= MIN_META_DURATION_MIN]
+    return full_scenes[0] if full_scenes else None
 
 
 def dedupe_strings(values: list[str]) -> list[str]:
@@ -385,6 +588,55 @@ def resolve_verified_imb(
     return None, checks
 
 
+def _split_scene_for_ajax(scene_id: str, html_text: str) -> tuple[str, str]:
+    m_ajax = re.search(
+        r"/sys/media_(?:photos|thumbs|tools)\.php\?[^\"'<>]*\b"
+        r"(?:s=(\d+)&(?:amp;)?(?:scene|sc)=(\d+)|(?:scene|sc)=(\d+)&(?:amp;)?s=(\d+))",
+        html_text,
+        re.IGNORECASE,
+    )
+    if m_ajax:
+        if m_ajax.group(1) and m_ajax.group(2):
+            return m_ajax.group(1), m_ajax.group(2)
+        if m_ajax.group(3) and m_ajax.group(4):
+            return m_ajax.group(4), m_ajax.group(3)
+    if len(scene_id) > 6:
+        return scene_id[:-6], scene_id[-6:]
+    return "0", scene_id
+
+
+def fetch_ajax_imb_urls(
+    scraper: requests.Session,
+    scene_id: str,
+    html_text: str,
+    referer_url: str,
+) -> list[str]:
+    """Fetch Data18's lazy-loaded Primary Image (pic=1401) or Photoset #1 (pic=1001) for imb.dt18.com."""
+    s_prefix, short_id = _split_scene_for_ajax(scene_id, html_text)
+    headers = {
+        "Referer": referer_url,
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    for pic_id in ("1401", "1001"):
+        ajax_url = (
+            f"https://www.data18.com/sys/media_photos.php"
+            f"?s={s_prefix}&scene={short_id}&animate=1&pic={pic_id}&mscene=&screen=1138"
+        )
+        try:
+            res = scraper.get(ajax_url, headers=headers, timeout=REQUEST_TIMEOUT)
+            if res.status_code != 200 or not res.text:
+                continue
+            found = [
+                ("https:" + u if u.startswith("//") else u)
+                for u in IMB_URL_RE.findall(res.text.replace(r"\/", "/"))
+            ]
+            if found:
+                return dedupe_strings(found)
+        except requests.RequestException:
+            return []
+    return []
+
+
 def pick_scene_posters(
     scraper: requests.Session,
     page_imgs: list[str],
@@ -435,17 +687,11 @@ def pick_scene_posters(
         or (thumbs[0] if thumbs else None)
         or verified_imb
     )
-    hd_poster_url = (
-        verified_imb
-        or (cdn_fulls[0] if cdn_fulls else None)
-        or (thumbs[0] if thumbs else None)
-        or poster_url
-    )
-
     if not poster_url and fallback_poster and is_usable_image_url(fallback_poster):
         poster_url = fallback_poster
-    if not hd_poster_url:
-        hd_poster_url = poster_url
+
+    # Only store hd_poster_url when we have a distinct HD image (saves DB space)
+    hd_poster_url = verified_imb if (verified_imb and verified_imb != poster_url) else None
 
     img_debug = {
         "imb_imgs": imb_all[:6],
@@ -624,12 +870,12 @@ def parse_card_cast_studio(card: Any, card_text: str) -> tuple[list[str], str | 
         txt = clean_text(a.get_text(" ", strip=True))
         if is_performer_profile_href(href) and is_clean_cast_name(txt):
             cast.append(txt)
-        elif not studio and is_single_segment_path(href, "studios") and txt:
-            studio = txt
-        elif not site and is_single_segment_path(href, "sites") and txt:
-            site = txt
-        elif not network and is_single_segment_path(href, "networks") and txt:
-            network = txt
+        elif not studio and is_single_segment_path(href, "studios") and is_clean_org_value(txt):
+            studio = clean_org_value(txt)
+        elif not site and is_single_segment_path(href, "sites") and is_clean_org_value(txt):
+            site = clean_org_value(txt)
+        elif not network and is_single_segment_path(href, "networks") and is_clean_org_value(txt):
+            network = clean_org_value(txt)
 
     return dedupe_strings(cast), studio, site, network
 
@@ -812,49 +1058,130 @@ def extract_json_ld_objects(soup: BeautifulSoup) -> list[dict[str, Any]]:
 def parse_labeled_metadata(soup: BeautifulSoup) -> dict[str, Any]:
     found: dict[str, Any] = {}
 
-    def record(label_raw: str, container: Any) -> None:
-        label = clean_text(label_raw).rstrip(":").lower()
+    def record_values(label_raw: str, links: list[Any], raw_text: str) -> None:
+        label = clean_text(label_raw).lstrip("|•·-–— ").rstrip(":").strip().lower()
         field = LABEL_FIELD_MAP.get(label)
-        if not field or not container:
+        if not field:
             return
         if field == "cast_names":
-            links = [
+            names = [
                 a.get_text(" ", strip=True)
-                for a in container.find_all("a")
+                for a in links
                 if is_performer_profile_href(a.get("href") or "")
             ]
-            if links:
-                found[field] = dedupe_strings([n for n in links if is_clean_cast_name(n)])
+            cleaned = [n for n in names if is_clean_cast_name(n)]
+            if cleaned:
+                existing = list(found.get(field) or [])
+                found[field] = dedupe_strings(existing + cleaned)
             return
         if field in found and found[field]:
             return
         if field == "release_date":
-            d = parse_date(container.get_text(" ", strip=True))
+            d = parse_date(raw_text)
             if d:
                 found[field] = d
             return
-        link = container.find("a")
-        val = clean_text(link.get_text(" ", strip=True) if link else container.get_text(" ", strip=True))
-        val = re.sub(rf"^{re.escape(label_raw)}\s*", "", val, flags=re.IGNORECASE).strip(" :|-")
+        if field == "duration_min":
+            dur = parse_duration_minutes(_clean_duration_head(raw_text))
+            if dur and dur >= MIN_META_DURATION_MIN:
+                found[field] = dur
+            return
+        val = ""
+        for a in links:
+            cand = clean_org_value(a.get_text(" ", strip=True))
+            if is_clean_org_value(cand):
+                val = cand
+                break
+        if not val:
+            raw_cand = re.sub(
+                rf"^{re.escape(label_raw)}\s*", "", clean_text(raw_text), flags=re.IGNORECASE
+            )
+            raw_cand = STOP_LABEL_IN_TEXT_RE.split(raw_cand, maxsplit=1)[0]
+            raw_cand = clean_org_value(raw_cand)
+            if is_clean_org_value(raw_cand):
+                val = raw_cand
         if val:
             found[field] = val
+
+    def collect_siblings(start_node: Any, stop_on_pipe: bool = True) -> tuple[list[Any], list[str]]:
+        sib_links: list[Any] = []
+        sib_texts: list[str] = []
+        for sib in start_node.next_siblings:
+            name = getattr(sib, "name", None)
+            if name in {"br", "p", "div", "hr", "tr", "li", "h1", "h2", "h3", "h4"}:
+                break
+            if name in {"b", "strong", "span"}:
+                sib_lbl = clean_text(sib.get_text(" ", strip=True)).lstrip("|•· ").strip()
+                if (
+                    (sib_lbl.endswith(":") and len(sib_lbl) <= 30)
+                    or (name in {"b", "strong"} and sib_lbl.rstrip(":").lower() in LABEL_FIELD_MAP)
+                ):
+                    break
+            if name is None:
+                raw_txt = str(sib)
+                if stop_on_pipe and STOP_LABEL_IN_TEXT_RE.search(raw_txt):
+                    head = STOP_LABEL_IN_TEXT_RE.split(raw_txt, maxsplit=1)[0]
+                    if clean_text(head):
+                        sib_texts.append(clean_text(head))
+                    break
+                if clean_text(raw_txt):
+                    sib_texts.append(clean_text(raw_txt))
+                continue
+            if name == "a" and sib.get("href"):
+                sib_links.append(sib)
+            else:
+                sib_links.extend(sib.find_all("a", href=True))
+            txt = clean_text(sib.get_text(" ", strip=True))
+            if txt:
+                sib_texts.append(txt)
+        return sib_links, sib_texts
 
     for tr in soup.find_all("tr"):
         cells = tr.find_all(["th", "td"])
         if len(cells) >= 2:
-            record(cells[0].get_text(" ", strip=True), cells[1])
+            record_values(
+                cells[0].get_text(" ", strip=True),
+                cells[1].find_all("a", href=True),
+                cells[1].get_text(" ", strip=True),
+            )
 
     for dt in soup.find_all("dt"):
         dd = dt.find_next_sibling("dd")
         if dd:
-            record(dt.get_text(" ", strip=True), dd)
+            record_values(
+                dt.get_text(" ", strip=True),
+                dd.find_all("a", href=True),
+                dd.get_text(" ", strip=True),
+            )
 
-    for tag in soup.find_all(["b", "strong"]):
+    for tag in soup.find_all(["b", "strong", "span"]):
         lbl = clean_text(tag.get_text(" ", strip=True))
-        if lbl.endswith(":") and tag.parent:
-            parent_text = clean_text(tag.parent.get_text(" ", strip=True))
-            if len(parent_text) <= 500:
-                record(lbl, tag.parent)
+        if not lbl or len(lbl) > 35:
+            continue
+        lbl_norm = lbl.lstrip("|•·-–— ").rstrip(":").strip().lower()
+        if tag.name == "span" and not lbl.endswith(":"):
+            continue
+        if lbl_norm not in LABEL_FIELD_MAP:
+            continue
+        sib_links, sib_texts = collect_siblings(tag, stop_on_pipe=True)
+        record_values(lbl, sib_links, " ".join(sib_texts))
+
+    for node in soup.find_all(string=INLINE_LABEL_NODE_RE):
+        if node.parent and node.parent.name in SKIP_TEXT_PARENTS:
+            continue
+        node_str = str(node)
+        matches = list(INLINE_LABEL_NODE_RE.finditer(node_str))
+        if not matches:
+            continue
+        for i, m in enumerate(matches):
+            lbl_key = m.group(1).strip()
+            seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(node_str)
+            tail = re.sub(r"\s*[|•·]\s*$", "", node_str[m.end():seg_end]).strip()
+            if tail:
+                record_values(lbl_key, [], tail)
+            elif i == len(matches) - 1:
+                sib_links, sib_texts = collect_siblings(node, stop_on_pipe=True)
+                record_values(lbl_key, sib_links, " ".join(sib_texts))
 
     return found
 
@@ -881,6 +1208,7 @@ def fetch_scene_detail(
 
     title = ""
     release_date = candidate.get("release_date") or labeled.get("release_date")
+    duration_min = extract_duration_from_dom(soup) or labeled.get("duration_min")
     ld_images: list[str] = []
     cast_names: list[str] = list(candidate.get("fallback_cast") or [])
     studio = labeled.get("studio") or candidate.get("fallback_studio")
@@ -899,6 +1227,10 @@ def fetch_scene_detail(
             title = clean_title(obj["name"])
         if not release_date and obj.get("datePublished"):
             release_date = parse_date(obj["datePublished"])
+        if not duration_min and obj.get("duration"):
+            ld_dur = parse_duration_minutes(obj["duration"])
+            if ld_dur and ld_dur >= MIN_META_DURATION_MIN:
+                duration_min = ld_dur
         for img_key in ("image", "thumbnailUrl"):
             val = obj.get(img_key)
             if isinstance(val, str):
@@ -937,6 +1269,22 @@ def fetch_scene_detail(
             or parse_date(meta_content("itemprop", "datePublished"))
         )
 
+    if not duration_min:
+        body_text = clean_text(soup.get_text(" ", strip=True))
+        m_dur = DURATION_BODY_RE.search(body_text)
+        if m_dur:
+            body_dur = parse_duration_minutes(m_dur.group(1))
+            if body_dur and body_dur >= MIN_META_DURATION_MIN:
+                duration_min = body_dur
+
+    if not duration_min:
+        meta_dur = (
+            parse_duration_minutes(meta_content("property", "video:duration"))
+            or parse_duration_minutes(meta_content("itemprop", "duration"))
+        )
+        if meta_dur and meta_dur >= MIN_META_DURATION_MIN:
+            duration_min = meta_dur
+
     page_imgs: list[str] = list(ld_images)
     og_img = meta_content("property", "og:image")
     if og_img:
@@ -950,12 +1298,23 @@ def fetch_scene_detail(
         v_poster = (video.get("poster") or "").strip()
         if v_poster:
             page_imgs.append(urljoin(final_url, v_poster))
-    for imb_url in re.findall(
-        r"https?://imb\.dt18\.com/[^\s\"'<>\\;,)]+",
-        html_text.replace(r"\/", "/"),
-        flags=re.IGNORECASE,
-    ):
+    for imb_url in IMB_URL_RE.findall(html_text.replace(r"\/", "/")):
+        if imb_url.startswith("//"):
+            imb_url = "https:" + imb_url
         page_imgs.append(imb_url)
+
+    id_keys = [scene_id, scene_id[-6:]] if len(scene_id) > 6 else [scene_id]
+    has_initial_imb = any(
+        urlparse(u).netloc.lower() == "imb.dt18.com"
+        and any(re.search(rf"(?<!\d){re.escape(k)}(?!\d)", urlparse(u).path) for k in id_keys)
+        for u in page_imgs
+    )
+    ajax_imb_used = False
+    if FETCH_AJAX_IMB and not has_initial_imb:
+        ajax_imgs = fetch_ajax_imb_urls(scraper, scene_id, html_text, final_url)
+        if ajax_imgs:
+            page_imgs.extend(ajax_imgs)
+            ajax_imb_used = True
 
     poster_url, hd_poster_url, img_debug = pick_scene_posters(
         scraper,
@@ -975,17 +1334,18 @@ def fetch_scene_detail(
             continue
         if is_performer_profile_href(href) and is_clean_cast_name(txt):
             cast_names.append(txt)
-        elif not studio and is_single_segment_path(href, "studios"):
-            studio = txt
-        elif not site and is_single_segment_path(href, "sites"):
-            site = txt
+        elif not studio and is_single_segment_path(href, "studios") and is_clean_org_value(txt):
+            studio = clean_org_value(txt)
+        elif not site and is_single_segment_path(href, "sites") and is_clean_org_value(txt):
+            site = clean_org_value(txt)
         elif not webserie and (
-            is_single_segment_path(href, "webseries") or is_single_segment_path(href, "series")
+            is_single_segment_path(href, "webseries")
+            or is_single_segment_path(href, "webserie")
         ):
-            if not re.match(r"^\d+\s+movies?$", txt, re.I):
-                webserie = txt
-        elif not network and is_single_segment_path(href, "networks"):
-            network = txt
+            if is_clean_org_value(txt):
+                webserie = clean_org_value(txt)
+        elif not network and is_single_segment_path(href, "networks") and is_clean_org_value(txt):
+            network = clean_org_value(txt)
 
     cast_names = dedupe_strings([n for n in cast_names if is_clean_cast_name(n)])
 
@@ -994,6 +1354,7 @@ def fetch_scene_detail(
         "list_id": candidate.get("list_id"),
         "title": title or None,
         "release_date": release_date,
+        "duration_min": duration_min,
         "poster_url": poster_url,
         "hd_poster_url": hd_poster_url,
         "cast_names": cast_names,
@@ -1006,6 +1367,7 @@ def fetch_scene_detail(
     }
     debug = {
         "verified_imb": img_debug["verified_imb"],
+        "ajax_imb_used": ajax_imb_used,
         "synopsis_source": synopsis_source,
     }
     return row, debug
@@ -1029,6 +1391,7 @@ def normalize_row(raw: dict[str, Any], now_iso: str) -> dict[str, Any]:
     row = {col: raw.get(col) for col in SCENE_COLUMNS}
     row["scene_id"] = str(raw["scene_id"]).strip()
     row["list_id"] = int(raw["list_id"]) if raw.get("list_id") is not None else None
+    row["duration_min"] = int(raw["duration_min"]) if raw.get("duration_min") is not None else None
     row["poster_url"] = strip_cdn_prefix(raw.get("poster_url"))
     row["hd_poster_url"] = strip_cdn_prefix(raw.get("hd_poster_url"))
     row["cast_names"] = [str(c).strip() for c in (raw.get("cast_names") or []) if c and str(c).strip()]
@@ -1038,7 +1401,7 @@ def normalize_row(raw: dict[str, Any], now_iso: str) -> dict[str, Any]:
     return row
 
 
-def upsert_scenes(db: psycopg.Connection, rows: list[dict[str, Any]]) -> int:
+def upsert_scenes(db: psycopg.Connection, rows: list[dict[str, Any]], refresh_mode: bool = False) -> int:
     if not rows:
         return 0
 
@@ -1062,11 +1425,12 @@ def upsert_scenes(db: psycopg.Connection, rows: list[dict[str, Any]]) -> int:
         print(f"[DRY_RUN] Would upsert {len(items)} scene(s). Sample:\n{json.dumps(items[0], indent=2)}")
         return len(items)
 
+    sql = REFRESH_UPSERT_SQL if refresh_mode else UPSERT_SQL
     with db.cursor() as cur:
         for i in range(0, len(items), BATCH_SIZE):
             chunk = items[i : i + BATCH_SIZE]
             values = [tuple(item[col] for col in SCENE_COLUMNS) for item in chunk]
-            cur.executemany(UPSERT_SQL, values)
+            cur.executemany(sql, values)
             db.commit()
             print(f"[upsert] Committed batch {i // BATCH_SIZE + 1} ({len(chunk)} row(s))")
 
@@ -1083,9 +1447,9 @@ def load_state() -> dict[str, Any]:
         except (OSError, json.JSONDecodeError) as err:
             print(f"[warn] Could not read {STATE_FILE}: {err}; using defaults.")
     return {
-        "next_page": 5,
+        "next_page": 1 if REFRESH_EXISTING else 5,
         "total_anchor": DEFAULT_TOTAL_ANCHOR,
-        "last_min_list_id": 520610,
+        "last_min_list_id": None if REFRESH_EXISTING else 520610,
         "cooldown_until": None,
         "total_crawled": 0,
         "last_run_at": None,
@@ -1132,16 +1496,17 @@ def main() -> int:
         except ValueError:
             pass
 
+    default_start = 1 if REFRESH_EXISTING else 5
     start_page = (
         max(1, int(OVERRIDE_START_PAGE))
         if OVERRIDE_START_PAGE
-        else max(1, int(state.get("next_page", 5)))
+        else max(1, int(state.get("next_page", default_start)))
     )
     total_anchor = int(state.get("total_anchor") or DEFAULT_TOTAL_ANCHOR)
-    last_min_lid = state.get("last_min_list_id")
+    last_min_lid = None if OVERRIDE_START_PAGE else state.get("last_min_list_id")
 
     with make_db_connection() as db:
-        if MAX_TARGET_ROWS > 0:
+        if MAX_TARGET_ROWS > 0 and not REFRESH_EXISTING:
             current_count = fetch_total_row_count(db)
             if current_count >= MAX_TARGET_ROWS:
                 print(f"[cap] Table already has {current_count} rows (MAX_TARGET_ROWS={MAX_TARGET_ROWS}).")
@@ -1156,9 +1521,10 @@ def main() -> int:
         scraper = make_scraper_session()
         end_page = start_page + MAX_PAGES - 1
         print(
-            f"[crawl] pages={start_page}-{end_page} anchor={total_anchor} min_lid={last_min_lid} "
+            f"[crawl] mode={'refresh' if REFRESH_EXISTING else 'backfill'} state={STATE_FILE} "
+            f"pages={start_page}-{end_page} anchor={total_anchor} min_lid={last_min_lid} "
             f"max_scenes={MAX_SCENES_PER_RUN} auto_resume={AUTO_RESUME} "
-            f"verify_imb={VERIFY_IMB} dry_run={DRY_RUN}"
+            f"ajax_imb={FETCH_AJAX_IMB} verify_imb={VERIFY_IMB} dry_run={DRY_RUN}"
         )
 
         seen_page_heads: set[str] = set()
@@ -1188,7 +1554,7 @@ def main() -> int:
                 print(f"[stop] Reached MAX_SCENES_PER_RUN={MAX_SCENES_PER_RUN}.")
                 break
 
-            if MAX_TARGET_ROWS > 0 and pages_completed_since_cap_check >= 10:
+            if MAX_TARGET_ROWS > 0 and not REFRESH_EXISTING and pages_completed_since_cap_check >= 10:
                 pages_completed_since_cap_check = 0
                 current_count = fetch_total_row_count(db)
                 if current_count >= MAX_TARGET_ROWS:
@@ -1258,9 +1624,13 @@ def main() -> int:
                 page_min = min(page_lids)
                 last_min_lid = page_min if last_min_lid is None else min(int(last_min_lid), page_min)
 
-            existing_ids = fetch_existing_ids_for_page(db, [c["scene_id"] for c in candidates])
-            unseen_candidates = [c for c in candidates if c["scene_id"] not in existing_ids]
-            page_candidates = unseen_candidates[:remaining]
+            if REFRESH_EXISTING:
+                target_candidates = candidates
+            else:
+                existing_ids = fetch_existing_ids_for_page(db, [c["scene_id"] for c in candidates])
+                target_candidates = [c for c in candidates if c["scene_id"] not in existing_ids]
+
+            page_candidates = target_candidates[:remaining]
 
             if not page_candidates:
                 print(f"[page {page}] all {len(candidates)} scenes already in Aiven; advancing.")
@@ -1274,7 +1644,7 @@ def main() -> int:
             page_rows: list[dict[str, Any]] = []
             aborted = False
             fatal_hit = False
-            page_incomplete = len(page_candidates) < len(unseen_candidates)
+            page_incomplete = len(page_candidates) < len(target_candidates)
 
             for idx, cand in enumerate(page_candidates, start=1):
                 if time.monotonic() - started_at >= MAX_RUNTIME_SEC:
@@ -1290,10 +1660,12 @@ def main() -> int:
                     page_rows.append(row)
                     has_imb = "yes" if debug.get("verified_imb") else "no"
                     has_syn = "yes" if row.get("synopsis") else "no"
+                    dur_lbl = f"{row['duration_min']}m" if row.get("duration_min") else "-"
+                    ws_lbl = row.get("webserie") or "-"
                     print(
                         f"[p{page} {idx}/{len(page_candidates)}] {row['scene_id']} | "
-                        f"lid={row['list_id']} | {row['release_date']} | "
-                        f"imb={has_imb} syn={has_syn} | {row['title']}"
+                        f"lid={row['list_id']} | {row['release_date']} | dur={dur_lbl} | "
+                        f"imb={has_imb} syn={has_syn} | ws={ws_lbl} | {row['title']}"
                     )
                 except FATAL_EXCEPTIONS as err:
                     print(f"[fatal] Code error on {cand['data18_url']}: {type(err).__name__}: {err}")
@@ -1322,9 +1694,9 @@ def main() -> int:
 
             total_attempted += len(page_rows)
             if page_rows:
-                total_saved += upsert_scenes(db, page_rows)
-            elif not aborted and unseen_candidates:
-                print(f"[stop] Page {page} saved 0/{len(page_candidates)} unseen scenes; holding page {page}.")
+                total_saved += upsert_scenes(db, page_rows, refresh_mode=REFRESH_EXISTING)
+            elif not aborted and target_candidates:
+                print(f"[stop] Page {page} saved 0/{len(page_candidates)} scenes; holding page {page}.")
                 next_page = page
                 status_label = "page-failed"
                 exit_code = 1
@@ -1362,6 +1734,7 @@ def main() -> int:
 
         print(
             f"[done] {'Would upsert' if DRY_RUN else 'Upserted'} {total_saved} scene(s) | "
+            f"mode={'refresh' if REFRESH_EXISTING else 'backfill'} | "
             f"status={status_label} | next_start_page={next_page} | min_lid={last_min_lid}"
         )
     return exit_code
