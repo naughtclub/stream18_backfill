@@ -6,7 +6,7 @@ on:
       refresh_existing:
         description: "Re-crawl & overwrite existing rows (uses data/refresh_state.json so crawl_state.json stays at page 5293)"
         type: boolean
-        default: false
+        default: true
       start_page:
         description: "Optional override page (leave blank to auto-resume from state file)"
         default: ""
