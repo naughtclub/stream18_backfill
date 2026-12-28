@@ -1,9 +1,9 @@
 {
-  "next_page": 9298,
+  "next_page": 9696,
   "total_anchor": 520729,
-  "last_min_list_id": 242036,
+  "last_min_list_id": 230066,
   "cooldown_until": null,
-  "total_crawled": 279116,
-  "last_run_at": "2026-12-28T10:19:29.861838+00:00",
+  "total_crawled": 291067,
+  "last_run_at": "2026-12-28T15:20:06.032628+00:00",
   "last_status": "runtime-cap"
 }
